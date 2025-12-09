@@ -26,7 +26,8 @@ from tqdm.auto import trange
 
 from flax.training.train_state import TrainState
 
-from src.networks import EnsembleCritic, DetActor, EnsembleCritic_swish
+# from src.networks import EnsembleCritic, DetActor, EnsembleCritic_swish
+from src.networks import EnsembleCritic, DetActor
 from src.utils.buffer import ReplayBuffer
 from src.utils.common import Metrics, make_env, evaluate, wrap_env
 
@@ -54,7 +55,7 @@ class Config:
     policy_freq: int = 2
     normalize_q: bool = True
     # training params
-    dataset_name: str = "halfcheetah-medium-v2"
+    dataset_name: str = "hopper-medium-v2"  #antmaze-umaze-v2
     batch_size: int = 1024
     num_epochs: int = 1000
     num_updates_on_epoch: int = 1000
@@ -69,7 +70,7 @@ class Config:
     robust_eps: float = 0.01  # default value
     robust_alpha: float = 0.5  # default value
     hjb_discount: float = 0.01  # default value
-    sim_w: float = 0.1  # default value
+    sim_w: float = 0.001  # default value 0.1
     strict_dim: Any = None
     strict_min: float = None
     strict_max: float = None
@@ -114,21 +115,25 @@ def update_actor(
         q_values = critic.apply_fn(critic.params, batch["states"], actions).min(0)
         #check_for_nans(q_values, "q_values")
 
-        lmbda = 1
+        #ode loss
+        J_pi = jax.jacrev(lambda x: actor.apply_fn(params, x)) 
+        dPidS = jax.vmap(J_pi)(batch["states"])
+        delta_a_pred = jnp.einsum("bas,bs->ba", dPidS, batch["next_states"] - batch["states"])
+        ode_loss = ((delta_a_pred - (batch["next_actions"] - batch["actions"]))**2).sum(-1)
+
+        lmbda = 1 #2.5
         if normalize_q:
             lmbda = jax.lax.stop_gradient(1 / jax.numpy.abs(q_values).mean())
             #check_for_nans(lmbda, "lmbda")
-        loss = (beta * bc_penalty * (jax.lax.stop_gradient(jax.numpy.abs(q_values).mean())) - lmbda * q_values).mean()
-        
-        #loss = (- q_values).mean()
+        loss = (beta * bc_penalty + beta * ode_loss - lmbda * q_values).mean()  
         
         # logging stuff
         random_actions = jax.random.uniform(random_action_key, shape=batch["actions"].shape, minval=-1.0, maxval=1.0)
         new_metrics = metrics.update({
             "actor_loss": loss,
-            "bc_mse_policy": bc_penalty.mean(),
-            "bc_mse_random": ((random_actions - batch["actions"]) ** 2).sum(-1).mean(),
-            "action_mse": ((actions - batch["actions"]) ** 2).mean()
+            "bc_mse_policy": (beta * bc_penalty).mean(),
+            "ode_loss": (beta * ode_loss).mean(), #((random_actions - batch["actions"]) ** 2).sum(-1).mean(),
+            "action_Q_mse": (lmbda * q_values).mean() #((actions - batch["actions"]) ** 2).mean()
         })
         return loss, new_metrics
 
@@ -168,27 +173,27 @@ def update_critic(
     key, actions_key = jax.random.split(key)
 
     next_actions = actor.apply_fn(actor.target_params, batch["next_states"])
+    optimal_actions = actor.apply_fn(actor.target_params, batch["states"])
     noise = jax.numpy.clip(
         (jax.random.normal(actions_key, next_actions.shape) * policy_noise),
         -noise_clip,
         noise_clip,
     )
     next_actions = jax.numpy.clip(next_actions + noise, -1, 1)
+
     #print("training", next_actions.min(), next_actions.max())
     bc_penalty = ((next_actions - batch["next_actions"]) ** 2).sum(-1)
     next_q = critic.apply_fn(critic.target_params, batch["next_states"], next_actions).min(0)
-    next_q = next_q - beta * bc_penalty
 
-    target_q = batch["rewards"] + (1 - batch["dones"]) * gamma * next_q
+    # next_q = next_q - beta * bc_penalty
 
+    target_q = batch["rewards"] + (1 - batch["dones"]) * gamma * next_q 
 
 
     def critic_loss_fn(critic_params):
         # [N, batch_size] - [1, batch_size]
         q = critic.apply_fn(critic_params, batch["states"], batch["actions"])
         q_min = q.min(0).mean()
-
-
 
         def value_fn(states, actions):
             return jnp.mean(critic.apply_fn(critic_params, states, actions))
@@ -204,33 +209,25 @@ def update_critic(
             dot_product = jnp.sum(a * b, axis=-1)  # Element-wise multiplication and sum over the last axis
             norm_a = jnp.linalg.norm(a, axis=-1)
             norm_b = jnp.linalg.norm(b, axis=-1)
-            return dot_product / (norm_a * norm_b)
-        trust = cosine_similarity_jax(state_grad, (batch["next_states"] - batch["states"]))
-        
-        e = random.uniform(0, 1)
-        random_state = batch["states"] - (batch["next_states"] - batch["states"]) * e
-        andom_value, random_state_grad = jax.value_and_grad(value_fn)(random_state, batch["actions"])
-        random_trust = cosine_similarity_jax(random_state_grad, ((batch["next_states"] - batch["states"]) ))
+            return dot_product / (norm_a * norm_b + 1e-8)
+        state_loss = cosine_similarity_jax(state_grad, (batch["next_states"] - batch["states"]))
 
-        tolerance = 1  # set your tolerance threshold
-        action_grad_squared = (action_grad**2).sum(-1)
+        J_pi = jax.jacrev(lambda x: actor.apply_fn(actor.target_params, x)) 
+        dPidS = jax.vmap(J_pi)(batch["states"])
+        delta_a_pred = jnp.einsum("bas,bs->ba", dPidS, batch["next_states"] - batch["states"])
+        action_loss = cosine_similarity_jax(action_grad, delta_a_pred)
 
-        action_grad_squared_with_tolerance = jnp.where(action_grad_squared < tolerance, jnp.zeros_like(action_grad_squared), action_grad_squared)
+        loss = (((q - target_q[None, ...]) ** 2).sum(0)).mean() - 1.0 * state_loss.mean() - 1.0 * action_loss.mean()
 
-        first_order_loss_1 = jnp.exp(batch["rewards"] - averageR) * (-trust - random_trust + action_grad_squared_with_tolerance)
-       
-        log_info = ((q - jax.lax.stop_gradient(hjb_discount*(batch["rewards"] + (1 - batch["dones"]) *jnp.sum(state_grad * (batch["next_states"] - batch["states"]), axis=-1))))**2)
-        
-        loss = (((q - target_q[None, ...]) ** 2).sum(0)).mean() + sim_w*addition_loss_1.mean(0)
-        return loss, (q_min, (log_info).mean(1).sum(0), first_order_loss_1.mean(0), ((q - target_q[None, ...]) ** 2).sum(0).mean())
-
-    (loss, (q_min, hjb_loss, sim_loss, td)), grads = jax.value_and_grad(critic_loss_fn, has_aux=True)(critic.params)
+        return loss, (q_min, 1.0 * state_loss.mean(), 1.0 * action_loss.mean(), next_q.mean(0), ((q - target_q[None, ...]) ** 2).sum(0).mean())
+    
+    (loss, (q_min, state_loss, action_loss, sim_loss, td)), grads = jax.value_and_grad(critic_loss_fn, has_aux=True)(critic.params)
     new_critic = critic.apply_gradients(grads=grads)
     new_metrics = metrics.update({
         "critic_loss": loss,
         "q_min": q_min,
-        "sim_loss": sim_loss, 
-        "hjb_loss": hjb_loss,
+        "action_loss": action_loss,  
+        "state_loss": state_loss,
         "td_loss": td,
     })
     return key, new_critic, new_metrics
@@ -304,6 +301,7 @@ def main(config: Config):
     dict_config = asdict(config)
     dict_config["mlc_job_name"] = os.environ.get("PLATFORM_JOB_NAME")
 
+
     wandb.init(
         config=dict_config,
         project=config.project,
@@ -311,9 +309,12 @@ def main(config: Config):
         name=config.name,
         id=str(uuid.uuid4()),
     )
+    wandb.config.update(dict_config)
     wandb.mark_preempting()
     buffer = ReplayBuffer()
-    buffer.create_from_d4rl(config.dataset_name, config.normalize_reward, config.normalize_states, strict_dim=config.strict_dim, strict_min=config.strict_min, strict_max=config.strict_max, strict_r=config.strict_r, subsample=config.subsample)
+    # buffer.create_from_d4rl(config.dataset_name, config.normalize_reward, config.normalize_states, strict_dim=config.strict_dim, strict_min=config.strict_min, strict_max=config.strict_max, strict_r=config.strict_r, subsample=config.subsample)
+    buffer.create_from_d4rl(config.dataset_name, config.normalize_reward, config.normalize_states, ratio=1)
+
 
     key = jax.random.PRNGKey(seed=config.train_seed)
     key, actor_key, critic_key = jax.random.split(key, 3)
@@ -396,7 +397,7 @@ def main(config: Config):
     # metrics
     bc_metrics_to_log = [
         "critic_loss", "q_min", "actor_loss", "batch_entropy",
-        "bc_mse_policy", "bc_mse_random", "action_mse", "sim_loss", "hjb_loss", "td_loss"
+        "bc_mse_policy", "ode_loss", "action_Q_mse", "action_loss", "state_loss", "td_loss"
     ]
     # shared carry for update loops
     update_carry = {
@@ -434,7 +435,7 @@ def main(config: Config):
         wandb.log({"epoch": epoch, **{f"ReBRAC/{k}": v for k, v in mean_metrics.items()}})
 
         if epoch % config.eval_every == 0 or epoch == config.num_epochs - 1:
-            eval_returns = evaluate(eval_env, update_carry["actor"].params, actor_action_fn, config.eval_episodes,
+            eval_returns, action_fluc_rate = evaluate(eval_env, update_carry["actor"].params, actor_action_fn, config.eval_episodes,
                                     seed=config.eval_seed)
             normalized_score = eval_env.get_normalized_score(eval_returns) * 100.0
             wandb.log({
@@ -442,7 +443,9 @@ def main(config: Config):
                 "eval/return_mean": np.mean(eval_returns),
                 "eval/return_std": np.std(eval_returns),
                 "eval/normalized_score_mean": np.mean(normalized_score),
-                "eval/normalized_score_std": np.std(normalized_score)
+                "eval/normalized_score_std": np.std(normalized_score),
+                "eval/action_fluc_rate_mean": np.mean(action_fluc_rate),
+                "eval/action_fluc_rate_std": np.std(action_fluc_rate),
             })
 
     serialized_params = flax.serialization.to_bytes(update_carry["actor"].params)

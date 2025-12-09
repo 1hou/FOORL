@@ -105,11 +105,14 @@ class ReplayBuffer:
     data: Dict[str, jax.Array] = None
     mean: float = 0
     std: float = 1
+    ratio: float = 1.0
 
     def create_from_d4rl(self, dataset_name: str, normalize_reward: bool = False,
-                         normalize: bool = False):
-        d4rl_data = qlearning_dataset(gym.make(dataset_name))
-        buffer = {
+                         normalize: bool = False, ratio: float = 1.0):
+        
+        if ratio == 1.0:
+            d4rl_data = qlearning_dataset(gym.make(dataset_name))
+            buffer = {
             "states": jnp.asarray(d4rl_data["observations"], dtype=jnp.float32),
             "actions": jnp.asarray(d4rl_data["actions"], dtype=jnp.float32),
             "rewards": jnp.asarray(d4rl_data["rewards"], dtype=jnp.float32),
@@ -117,6 +120,18 @@ class ReplayBuffer:
             "next_actions": jnp.asarray(d4rl_data["next_actions"], dtype=jnp.float32),
             "dones": jnp.asarray(d4rl_data["terminals"], dtype=jnp.float32)
         }
+        else:
+            path = "/home/dodo/hyx/Github_project/First-Order-Offline-RL/first_order/dataset_d4rl/"
+            path = path + '{}-ratio-{}-seed-111.npy'.format(dataset_name, ratio)
+            d4rl_data = np.load(path, allow_pickle=True)[0]
+            buffer = {
+                "states": jnp.asarray(d4rl_data["observations"][:-1], dtype=jnp.float32),
+                "actions": jnp.asarray(d4rl_data["actions"][:-1], dtype=jnp.float32),
+                "rewards": jnp.asarray(d4rl_data["rewards"][:-1], dtype=jnp.float32),
+                "next_states": jnp.asarray(d4rl_data["next_observations"][:-1], dtype=jnp.float32),
+                "next_actions": jnp.asarray(d4rl_data["actions"][1:], dtype=jnp.float32),
+                "dones": jnp.asarray(d4rl_data["terminals"][:-1], dtype=jnp.float32)
+            }
         if normalize:
             self.mean, self.std = compute_mean_std(buffer["states"], eps=1e-3)
             buffer["states"] = normalize_states(
@@ -135,7 +150,7 @@ class ReplayBuffer:
         return self.data["states"].shape[0]
 
     def sample_batch(self, key: jax.random.PRNGKey, batch_size: int) -> Dict[str, jax.Array]:
-        indices = jax.random.randint(key, shape=(batch_size,), minval=0, maxval=self.size)
+        indices = jax.random.randint(key, shape=(batch_size,), minval=0, maxval= self.size) #self.size
         batch = jax.tree_map(lambda arr: arr[indices], self.data)
         return batch
 

@@ -2,14 +2,14 @@ actor_bc_coef: 0.01
 actor_learning_rate: 0.001
 actor_ln: false
 actor_n_hiddens: 3
-batch_size: 1024
+batch_size: 256 #1024
 critic_bc_coef: 0.5
-critic_learning_rate: 0.001
+critic_learning_rate: 3e-4 #0.001
 critic_ln: true
 critic_n_hiddens: 3
 dataset_name: walker2d-expert-v2
 eval_episodes: 10
-eval_every: 5
+eval_every: 20
 eval_seed: 42
 gamma: 0.99
 group: rebrac-walker2d-expert-v2
@@ -18,7 +18,7 @@ name: rebrac
 noise_clip: 0.5
 normalize_q: true
 normalize_reward: false
-normalize_states: false
+normalize_states: True #false
 num_epochs: 1000
 num_updates_on_epoch: 1000
 policy_freq: 2

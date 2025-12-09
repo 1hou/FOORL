@@ -71,17 +71,26 @@ def evaluate(env: gym.Env, params, action_fn: Callable, num_episodes: int, seed:
     env.observation_space.seed(seed)
 
     returns = []
+    returns_delta_action = []
     for _ in trange(num_episodes, desc="Eval", leave=False):
     # for _ in range(num_episodes):
         obs, done = env.reset(), False
         total_reward = 0.0
+        num_step = 0
+        sum_delta_action = 0.0
         while not done:
             action = np.asarray(jax.device_get(action_fn(params, obs)))
             obs, reward, done, _ = env.step(action)
             total_reward += reward
+            num_step += 1
+            delta_action = jnp.linalg.norm(action - last_action) if num_step > 1 else 0
+            sum_delta_action += delta_action
+            last_action = action
+        action_fluc_rate = sum_delta_action / num_step
         returns.append(total_reward)
+        returns_delta_action.append(action_fluc_rate)
 
-    return np.array(returns)
+    return np.array(returns), np.array(returns_delta_action)
 
 def apply_advQ_attack(last_states, actions, delta_state, critic, critic_params, robust_eps, rappo_on_state):
     # Random start.
